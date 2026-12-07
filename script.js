@@ -3765,7 +3765,7 @@ function definirPartesParagrafo(paragrafo, partes){
 }
 
 async function carregarModeloDocx(caminho){
-  const res = await fetch(caminho);
+  const res = await fetch(caminho, { cache: 'no-store' });
   if(!res.ok) throw new Error('Modelo não encontrado: ' + caminho);
   return await res.arrayBuffer();
 }
@@ -3845,7 +3845,7 @@ function arquivoImagemParaJpeg(file){
         canvas.toBlob(async blob=>{
           URL.revokeObjectURL(url);
           if(!blob){ reject(new Error('Não foi possível converter uma foto.')); return; }
-          resolve(new Uint8Array(await blob.arrayBuffer()));
+          resolve({ bytes: new Uint8Array(await blob.arrayBuffer()), width: canvas.width, height: canvas.height });
         }, 'image/jpeg', 0.9);
       }catch(e){
         URL.revokeObjectURL(url);
@@ -3904,17 +3904,82 @@ async function gerarRelatorioFotograficoVistoriaDocx(registro, arquivos){
   }
 
   const fotos = await Promise.all(arquivos.slice(0, PACOTE_VISTORIA_MAX_FOTOS).map(arquivoImagemParaJpeg));
+  const body = xmlDoc.getElementsByTagNameNS(NS_W, 'body')[0];
+  const proximoParagrafo = paragrafoFotos.nextSibling;
+  if(!body || !proximoParagrafo) throw new Error('Estrutura do modelo fotográfico inválida.');
+
+  // O logo da capa usa a relação de imagem do documento. Repeti-lo no topo de
+  // cada página de foto evita o comportamento instável do desenho flutuante no Word.
+  const primeiroParagrafo = body.getElementsByTagNameNS(NS_W, 'p')[0];
+  const logoCapa = primeiroParagrafo
+    ? Array.from(primeiroParagrafo.getElementsByTagNameNS(NS_W, 'r'))
+      .find(run => run.getElementsByTagNameNS(NS_W, 'drawing').length > 0)
+    : null;
+  if(!logoCapa) throw new Error('Logotipo da capa não encontrado no modelo.');
+
+  const NS_WP = 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
+  const criarParagrafoImagem = (run, alinhamento, novaPagina) => {
+    const paragrafo = xmlDoc.createElementNS(NS_W, 'w:p');
+    const propriedades = xmlDoc.createElementNS(NS_W, 'w:pPr');
+    if(novaPagina) propriedades.appendChild(xmlDoc.createElementNS(NS_W, 'w:pageBreakBefore'));
+    const jc = xmlDoc.createElementNS(NS_W, 'w:jc');
+    jc.setAttributeNS(NS_W, 'w:val', alinhamento);
+    propriedades.appendChild(jc);
+    const espacamento = xmlDoc.createElementNS(NS_W, 'w:spacing');
+    espacamento.setAttributeNS(NS_W, 'w:before', '0');
+    espacamento.setAttributeNS(NS_W, 'w:after', '0');
+    propriedades.appendChild(espacamento);
+    paragrafo.appendChild(propriedades);
+    paragrafo.appendChild(run);
+    body.insertBefore(paragrafo, proximoParagrafo);
+  };
+  const ajustarDimensoes = (run, largura, altura) => {
+    const desenho = run.getElementsByTagNameNS(NS_W, 'drawing')[0];
+    if(!desenho) throw new Error('Desenho não encontrado no modelo.');
+    const extents = [
+      ...desenho.getElementsByTagNameNS(NS_WP, 'extent'),
+      ...desenho.getElementsByTagNameNS(NS_A, 'ext')
+    ];
+    if(extents.length < 2) throw new Error('Dimensões da imagem não encontradas no modelo.');
+    extents.forEach(extent => {
+      extent.setAttribute('cx', largura);
+      extent.setAttribute('cy', altura);
+    });
+  };
+
   for(let i = 0; i < PACOTE_VISTORIA_MAX_FOTOS; i++){
     const slot = slotsFotos[i];
+    slot.run.parentNode.removeChild(slot.run);
     if(fotos[i]){
-      const caminhoImagem = 'word/' + slot.target.replace(/^\//, '');
-      zip.file(caminhoImagem, fotos[i]);
+      const foto = fotos[i];
+      zip.file('word/' + slot.target.replace(/^\//, ''), foto.bytes);
+      const larguraMax = 6667500, alturaMax = 8886825;
+      const escala = Math.min(larguraMax / foto.width, alturaMax / foto.height);
+      ajustarDimensoes(slot.run, Math.round(foto.width * escala), Math.round(foto.height * escala));
+
+      const logoRun = logoCapa.cloneNode(true);
+      ajustarDimensoes(logoRun, 1676400, 440436);
+      const docPr = logoRun.getElementsByTagNameNS(NS_WP, 'docPr')[0];
+      if(docPr) docPr.setAttribute('id', String(30 + i));
+      criarParagrafoImagem(logoRun, 'right', true);
+      criarParagrafoImagem(slot.run, 'center', false);
     }else{
-      slot.run.parentNode.removeChild(slot.run);
       if(slot.rel) slot.rel.parentNode.removeChild(slot.rel);
       if(typeof zip.remove === 'function') zip.remove('word/' + slot.target.replace(/^\//, ''));
     }
   }
+
+  // O cabeçalho flutuante original pode cobrir a foto ou desaparecer em páginas
+  // alternadas. Cada página de foto agora contém seu próprio logo no topo.
+  const headerPath = 'word/header1.xml';
+  const headerFile = zip.file(headerPath);
+  if(!headerFile) throw new Error('Cabeçalho do relatório não encontrado no modelo.');
+  const headerDoc = new DOMParser().parseFromString(headerFile.asText(), 'application/xml');
+  const header = headerDoc.getElementsByTagNameNS(NS_W, 'hdr')[0];
+  if(!header) throw new Error('Estrutura do cabeçalho inválida.');
+  while(header.firstChild) header.removeChild(header.firstChild);
+  header.appendChild(headerDoc.createElementNS(NS_W, 'w:p'));
+  zip.file(headerPath, new XMLSerializer().serializeToString(headerDoc));
 
   // Segunda barreira: nenhum desenho pode permanecer apontando para uma relação
   // ou arquivo de imagem que já foi removido do pacote DOCX.
@@ -3951,50 +4016,26 @@ async function gerarRelatorioFotograficoVistoriaDocx(registro, arquivos){
   Array.from(xmlDoc.getElementsByTagNameNS(NS_W, 'lastRenderedPageBreak'))
     .forEach(node => { if(node.parentNode) node.parentNode.removeChild(node); });
 
-  // O Word mantém um parágrafo final vazio no corpo do documento. Se a última
-  // foto ocupa todo o espaço disponível, esse parágrafo pode ser empurrado
-  // sozinho para uma página extra. Remova apenas os parágrafos vazios finais.
-  const body = xmlDoc.getElementsByTagNameNS(NS_W, 'body')[0];
-  if(body){
-    // O modelo coloca uma quebra de seção contínua no parágrafo das fotos e
-    // deixa a seção final do corpo sem conteúdo. O Word pode paginar essa
-    // seção vazia como uma folha extra. Mantém as margens da seção das fotos,
-    // leva essas propriedades para a seção final e preserva cabeçalho/rodapé.
-    const propriedadesParagrafo = Array.from(paragrafoFotos.children)
-      .find(node => node.namespaceURI === NS_W && node.localName === 'pPr');
-    const secaoFotos = propriedadesParagrafo
-      ? Array.from(propriedadesParagrafo.children)
-        .find(node => node.namespaceURI === NS_W && node.localName === 'sectPr')
-      : null;
-    const secaoCorpo = Array.from(body.children)
-      .find(node => node.namespaceURI === NS_W && node.localName === 'sectPr');
+  // Mantém a capa e posiciona o logo repetido acima de cada foto.
+  const secaoCorpo = Array.from(body.children)
+    .find(node => node.namespaceURI === NS_W && node.localName === 'sectPr');
+  const margens = secaoCorpo
+    ? Array.from(secaoCorpo.children).find(node => node.namespaceURI === NS_W && node.localName === 'pgMar')
+    : null;
+  if(!margens) throw new Error('Margens do relatório não encontradas.');
+  margens.setAttributeNS(NS_W, 'w:top', '700');
 
-    if(secaoFotos && secaoCorpo){
-      const referencias = Array.from(secaoCorpo.children)
-        .filter(node => node.namespaceURI === NS_W && /^(headerReference|footerReference)$/.test(node.localName));
-      const propriedadesPagina = Array.from(secaoFotos.children)
-        .filter(node => node.namespaceURI === NS_W
-          && !/^(headerReference|footerReference|type|sectPrChange)$/.test(node.localName));
-      while(secaoCorpo.firstChild) secaoCorpo.removeChild(secaoCorpo.firstChild);
-      referencias.forEach(node => secaoCorpo.appendChild(node));
-      propriedadesPagina.forEach(node => secaoCorpo.appendChild(xmlDoc.importNode(node, true)));
-      propriedadesParagrafo.removeChild(secaoFotos);
-    }
-
-    const bodyChildren = Array.from(body.childNodes);
-    for(let i = bodyChildren.length - 1; i >= 0; i--){
-      const node = bodyChildren[i];
-      if(node.nodeType !== 1) continue;
-      if(node.localName === 'sectPr') continue;
-      if(node.localName !== 'p') break;
-      const temTexto = textoDosNos(nosDeTexto(node)).trim().length > 0;
-      const temConteudoVisual = node.getElementsByTagNameNS(NS_W, 'drawing').length > 0
-        || node.getElementsByTagNameNS(NS_W, 'pict').length > 0
-        || node.getElementsByTagNameNS(NS_W, 'object').length > 0
-        || node.getElementsByTagNameNS(NS_W, 'br').length > 0;
-      if(temTexto || temConteudoVisual) break;
-      body.removeChild(node);
-    }
+  // Elimina somente parágrafos vazios ao final para não gerar uma folha extra.
+  const bodyChildren = Array.from(body.childNodes);
+  for(let i = bodyChildren.length - 1; i >= 0; i--){
+    const node = bodyChildren[i];
+    if(node.nodeType !== 1) continue;
+    if(node.localName === 'sectPr') continue;
+    if(node.localName !== 'p') break;
+    const temTexto = textoDosNos(nosDeTexto(node)).trim().length > 0;
+    const temDesenho = node.getElementsByTagNameNS(NS_W, 'drawing').length > 0;
+    if(temTexto || temDesenho) break;
+    body.removeChild(node);
   }
 
   zip.file('word/document.xml', new XMLSerializer().serializeToString(xmlDoc));

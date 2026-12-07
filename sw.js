@@ -1,4 +1,4 @@
-const CACHE_NAME = 'controle-processos-v4';
+const CACHE_NAME = 'controle-processos-v5';
 const APP_SHELL = [
   './',
   './index.html',

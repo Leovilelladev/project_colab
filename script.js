@@ -13,6 +13,8 @@ function roleLabel(){
 // Credenciais e endpoint do projeto Supabase (banco de dados/backend) usado pelo app
 const SUPABASE_URL = 'https://amnnvhbwdfaeubdvtloz.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImFtbm52aGJ3ZGZhZXViZHZ0bG96Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQ4MTI3NjUsImV4cCI6MjEwMDM4ODc2NX0.j771rG4z6mMmVY9XlW0-psbIV3skqGlLSOde9S7B2ow';
+const ADMIN_LOGIN = 'admin';
+const ADMIN_LOGIN_EMAIL = 'leonardovilella19@gmail.com'; // alias local para a identidade admin do Supabase
 const TABLE = 'registros'; // nome da tabela principal no banco
 
 // Lista fixa dos bairros de Niterói, usada para validar e sugerir valores nos campos "bairro"
@@ -3411,15 +3413,16 @@ function toggleTheme(){
 }
 
 /* ===== Autenticação ===== */
-// Faz login via API de autenticação do Supabase (email/senha), busca o perfil (role/nome/foto) do usuário
+// Faz login via API de autenticação do Supabase; o alias "admin" usa a identidade real do administrador
 // e, se tudo der certo, libera a tela principal e liga os timers de atualização automática (dados, notificações, aviso)
 async function doLogin(){
-  const email = document.getElementById('login-email').value.trim();
+  const login = document.getElementById('login-email').value.trim();
+  const email = login.toLowerCase() === ADMIN_LOGIN ? ADMIN_LOGIN_EMAIL : login;
   const password = document.getElementById('login-pass').value;
   const errEl = document.getElementById('login-error');
 
-  if(!email || !password){
-    errEl.textContent = 'Preencha email e senha.';
+  if(!login || !password){
+    errEl.textContent = 'Preencha usuário/e-mail e senha.';
     return;
   }
   errEl.textContent = 'Entrando…';
@@ -3462,7 +3465,7 @@ async function doLogin(){
   }catch(e){
     accessToken = null;
     currentUser = null;
-    errEl.textContent = 'Email ou senha incorretos.';
+    errEl.textContent = 'Usuário/e-mail ou senha incorretos.';
   }
 }
 
